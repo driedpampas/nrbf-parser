@@ -209,8 +209,9 @@ impl<W: Write> Encoder<W> {
 
         for chunk in values.chunks(max_per_chunk) {
             let byte_len = chunk.len() * N;
-            for (dst, &val) in buf[..byte_len].chunks_exact_mut(N).zip(chunk) {
-                dst.copy_from_slice(&to_bytes(val));
+            let (dst_chunks, _) = buf[..byte_len].as_chunks_mut::<N>();
+            for (dst, &val) in dst_chunks.iter_mut().zip(chunk) {
+                *dst = to_bytes(val);
             }
             self.writer.write_all(&buf[..byte_len])?;
         }

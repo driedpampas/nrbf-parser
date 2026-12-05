@@ -346,11 +346,8 @@ impl<R: Read> Decoder<R> {
             self.reader.read_exact(&mut buf[..byte_len])?;
             self.offset += byte_len;
 
-            out.extend(
-                buf[..byte_len]
-                    .chunks_exact(N)
-                    .map(|chunk| convert(chunk.try_into().unwrap())),
-            );
+            let (chunks, _) = buf[..byte_len].as_chunks::<N>();
+            out.extend(chunks.iter().copied().map(&convert));
             remaining -= take;
         }
         Ok(out)
