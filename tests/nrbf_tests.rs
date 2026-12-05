@@ -247,12 +247,7 @@ fn class_with_primitive_array_member_and_class_with_id() {
         }),
         Record::ArraySinglePrimitive(ArraySinglePrimitive {
             object_id: 3,
-            primitive_type_enum: PrimitiveType::Int32,
-            element_values: vec![
-                PrimitiveValue::Int32(10),
-                PrimitiveValue::Int32(20),
-                PrimitiveValue::Int32(30),
-            ],
+            values: PrimitiveArray::Int32(vec![10, 20, 30]),
         }),
         Record::ClassWithId(ClassWithId {
             object_id: 5,
@@ -637,6 +632,50 @@ fn encoder_validates_inconsistent_records() {
     ));
 }
 
+#[test]
+fn large_primitive_arrays_and_max_depth() {
+    // Exercise >64 KiB byte array and >8 KiB fixed-width array chunked paths
+    let records = vec![
+        Record::ArraySinglePrimitive(ArraySinglePrimitive {
+            object_id: 1,
+            values: PrimitiveArray::Byte((0..80_000).map(|i| (i & 0xFF) as u8).collect()),
+        }),
+        Record::ArraySinglePrimitive(ArraySinglePrimitive {
+            object_id: 2,
+            values: PrimitiveArray::Int32((0..5_000).collect()),
+        }),
+        Record::ArraySinglePrimitive(ArraySinglePrimitive {
+            object_id: 3,
+            values: PrimitiveArray::Char(vec!['a', 'é', '中', '🦀']),
+        }),
+        Record::ArraySinglePrimitive(ArraySinglePrimitive {
+            object_id: 4,
+            values: PrimitiveArray::Decimal(vec!["1.23".into(), "-99.5".into()]),
+        }),
+        Record::MessageEnd,
+    ];
+    round_trip_bytes(&records);
+
+    // Build a deeply nested ArraySingleObject chain exceeding max_depth=8
+    let mut nested = Vec::new();
+    for id in 1..=12i32 {
+        nested.push(0x10); // ArraySingleObject
+        nested.extend_from_slice(&id.to_le_bytes());
+        nested.extend_from_slice(&1i32.to_le_bytes());
+    }
+    nested.push(0x0A); // ObjectNull at the leaf
+
+    let mut limited = Decoder::with_max_depth(nested.as_slice(), 8);
+    assert!(matches!(
+        limited.decode_next(),
+        Err(Error::MaxDepthExceeded(8))
+    ));
+
+    // Succeeds when limit is high enough
+    let mut generous = Decoder::with_max_depth(nested.as_slice(), 16);
+    assert!(generous.decode_next().unwrap().is_some());
+}
+
 #[cfg(feature = "interleaved")]
 mod interleaved_tests {
     use super::*;
@@ -692,8 +731,7 @@ mod interleaved_tests {
             }),
             Record::ArraySinglePrimitive(ArraySinglePrimitive {
                 object_id: 3,
-                primitive_type_enum: PrimitiveType::Byte,
-                element_values: vec![PrimitiveValue::Byte(1), PrimitiveValue::Byte(2)],
+                values: PrimitiveArray::Byte(vec![1, 2]),
             }),
             Record::ClassWithId(ClassWithId {
                 object_id: 4,

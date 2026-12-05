@@ -1,6 +1,6 @@
 [package]
 name = "nrbf-parser"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 authors = ["driedpampas@proton.me"]
 description = "A MS-NRBF (.NET Remoting Binary Format) parser and encoder for Rust"
@@ -20,6 +20,14 @@ interleaved = ["serde", "dep:serde_json"]
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", features = ["preserve_order"], optional = true }
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "nrbf_bench"
+harness = false
+required-features = ["interleaved"]
 
 [[example]]
 name = "parse_meta"

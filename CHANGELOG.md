@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-05
+
+### Added
+- `PrimitiveArray` packed typed array enum (`Boolean(Vec<bool>)`, `Byte(Vec<u8>)`, `Int32(Vec<i32>)`, etc.) with `primitive_type()`, `len()`, and `is_empty()` helpers.
+- Configurable recursion depth limit via `Decoder::with_max_depth` (default `DEFAULT_MAX_DEPTH = 128`) and `Error::MaxDepthExceeded(usize)` to defend against stack-overflow DoS on deeply nested inputs.
+- Criterion benchmark suite in `benches/nrbf_bench.rs`.
+
+### Performance
+- Bulk chunked I/O and packed `PrimitiveArray` storage deliver **~433×** faster `Byte[]` decoding (~45.6 GiB/s), **~73×** faster `Int32[]` decoding (~31.0 GiB/s), **~236×** faster `Byte[]` encoding (~50.2 GiB/s), and **~59×** faster `Int32[]` encoding (~48.4 GiB/s), while reducing primitive array memory footprint by up to 32×.
+- Compiled `Arc<[MemberKind]>` metadata registry in `Decoder` and `interleaved` eliminates `MemberTypeInfo` cloning on every `ClassWithId` (+38% faster class-graph decoding).
+- Fast-path `read_exact` for strings `<= 64 KiB`, stack-buffered varint encoding, pre-sized JSON maps, and zero-clone `T::deserialize(&Value)` in `interleaved` (+44% faster `to_interleaved`).
+
+### Breaking Changes (from `0.2.0`)
+- `ArraySinglePrimitive` now stores `values: PrimitiveArray` instead of separate `primitive_type_enum: PrimitiveType` and `element_values: Vec<PrimitiveValue>` fields.
+- Added `Error::MaxDepthExceeded(usize)` to `Error`.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added

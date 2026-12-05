@@ -11,7 +11,8 @@ A Rust parser and encoder for [MS-NRBF](https://learn.microsoft.com/en-us/opensp
 
 - **Full MS-NRBF Record Coverage**: Decodes and encodes all 20 MS-NRBF record types — headers, libraries, classes (`ClassWithMembersAndTypes`, `SystemClassWithMembersAndTypes`, `ClassWithMembers`, `SystemClassWithMembers`, `ClassWithId`), strings, arrays (`BinaryArray`, `ArraySinglePrimitive`, `ArraySingleObject`, `ArraySingleString`), null runs (`ObjectNull`, `ObjectNullMultiple256`, `ObjectNullMultiple`), method records (`BinaryMethodCall`, `BinaryMethodReturn`), and all primitive types (including UTF-8 `Char` and string-encoded `Decimal`).
 - **Lossless Round-Trip**: Preserves wire-level structure (including compressed null runs) for exact byte-for-byte re-encoding.
-- **Safe on Untrusted Input**: Validates lengths, ranks, null runs, varints, and UTF-8 sequences with bounded upfront allocations and zero panics.
+- **Safe on Untrusted Input**: Validates lengths, ranks, null runs, varints, UTF-8 sequences, and nesting depth (`Decoder::with_max_depth`, default `128`) with bounded upfront allocations and zero panics.
+- **High Throughput**: Packed `PrimitiveArray` storage with bulk chunked I/O and zero-allocation schema reuse (`Arc`-backed metadata registry).
 - **JSON & Interleaved JSON**: Optional `serde` derives and an `interleaved` module that pairs class field names directly with their values for human-readable editing.
 
 ## Installation
@@ -24,7 +25,7 @@ Or in `Cargo.toml` without `serde` / `serde_json`:
 
 ```toml
 [dependencies]
-nrbf-parser = { version = "0.2", default-features = false }
+nrbf-parser = { version = "0.3", default-features = false }
 ```
 
 ### Cargo Features
@@ -69,10 +70,20 @@ fn edit_interleaved(bytes: &[u8]) -> nrbf_parser::Result<Vec<u8>> {
 }
 ```
 
-## Examples
+## Examples & Benchmarks
 
 - `cargo run --example parse_meta -- <file> [output.json]`: Decodes an NRBF file and writes the records as JSON.
 - `cargo run --example round_trip -- <file>`: Verifies byte-for-byte identical reconstruction via direct encoding, `serde_json`, and `interleaved` JSON.
+- `cargo bench`: Runs the Criterion benchmark suite (`benches/nrbf_bench.rs`).
+
+Representative Criterion throughput on an x86_64 Linux laptop (`v0.3.0`):
+
+| Workload | Decode | Encode |
+| :--- | ---: | ---: |
+| `byte_array_100k` (`ArraySinglePrimitive`) | ~45.6 GiB/s | ~50.2 GiB/s |
+| `int32_array_100k` (`ArraySinglePrimitive`) | ~31.0 GiB/s | ~48.4 GiB/s |
+| `class_graph_1k` (`ClassWithId` graph) | ~260 MiB/s | ~2.11 GiB/s |
+| `string_array_5k` (`ArraySingleString`) | ~259 MiB/s | ~3.04 GiB/s |
 
 ## Limitations
 

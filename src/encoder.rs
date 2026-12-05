@@ -20,6 +20,8 @@ use crate::error::{Error, Result};
 use crate::records::*;
 use std::io::Write;
 
+const BULK_BUF_BYTES: usize = 8 * 1024;
+
 /// Streaming encoder for MS-NRBF binary payloads.
 pub struct Encoder<W: Write> {
     writer: W,
@@ -91,51 +93,61 @@ impl<W: Write> Encoder<W> {
 
     // --- Primitive & length helpers ---
 
+    #[inline]
     fn write_u8(&mut self, val: u8) -> Result<()> {
         self.writer.write_all(&[val])?;
         Ok(())
     }
 
+    #[inline]
     fn write_i16(&mut self, val: i16) -> Result<()> {
         self.writer.write_all(&val.to_le_bytes())?;
         Ok(())
     }
 
+    #[inline]
     fn write_u16(&mut self, val: u16) -> Result<()> {
         self.writer.write_all(&val.to_le_bytes())?;
         Ok(())
     }
 
+    #[inline]
     fn write_i32(&mut self, val: i32) -> Result<()> {
         self.writer.write_all(&val.to_le_bytes())?;
         Ok(())
     }
 
+    #[inline]
     fn write_u32(&mut self, val: u32) -> Result<()> {
         self.writer.write_all(&val.to_le_bytes())?;
         Ok(())
     }
 
+    #[inline]
     fn write_i64(&mut self, val: i64) -> Result<()> {
         self.writer.write_all(&val.to_le_bytes())?;
         Ok(())
     }
 
+    #[inline]
     fn write_u64(&mut self, val: u64) -> Result<()> {
         self.writer.write_all(&val.to_le_bytes())?;
         Ok(())
     }
 
+    #[inline]
     fn write_f32(&mut self, val: f32) -> Result<()> {
         self.writer.write_all(&val.to_le_bytes())?;
         Ok(())
     }
 
+    #[inline]
     fn write_f64(&mut self, val: f64) -> Result<()> {
         self.writer.write_all(&val.to_le_bytes())?;
         Ok(())
     }
 
+    #[inline]
     fn write_utf8_char(&mut self, c: char) -> Result<()> {
         let mut buf = [0u8; 4];
         let encoded = c.encode_utf8(&mut buf);
@@ -143,30 +155,65 @@ impl<W: Write> Encoder<W> {
         Ok(())
     }
 
-    fn write_variable_length_int(&mut self, mut value: u32) -> Result<()> {
+    #[inline]
+    fn write_variable_length_int(&mut self, value: u32) -> Result<()> {
+        if value < 0x80 {
+            return self.write_u8(value as u8);
+        }
+        self.write_variable_length_int_multi(value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_variable_length_int_multi(&mut self, mut value: u32) -> Result<()> {
         if value > i32::MAX as u32 {
             return Err(Error::InvalidLength {
                 context: "7-bit variable-length integer",
                 value: i64::from(value),
             });
         }
+        let mut buf = [0u8; 5];
+        let mut len = 0;
         loop {
             let mut byte = (value & 0x7F) as u8;
             value >>= 7;
             if value != 0 {
                 byte |= 0x80;
-                self.write_u8(byte)?;
+                buf[len] = byte;
+                len += 1;
             } else {
-                self.write_u8(byte)?;
+                buf[len] = byte;
+                len += 1;
+                self.writer.write_all(&buf[..len])?;
                 return Ok(());
             }
         }
     }
 
+    #[inline]
     fn write_length_prefixed_string(&mut self, s: &str) -> Result<()> {
         let len = usize_to_i32(s.len(), "string byte length")? as u32;
         self.write_variable_length_int(len)?;
         self.writer.write_all(s.as_bytes())?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_fixed_array<T: Copy, const N: usize>(
+        &mut self,
+        values: &[T],
+        to_bytes: impl Fn(T) -> [u8; N],
+    ) -> Result<()> {
+        let mut buf = [0u8; BULK_BUF_BYTES];
+        let max_per_chunk = BULK_BUF_BYTES / N;
+
+        for chunk in values.chunks(max_per_chunk) {
+            let byte_len = chunk.len() * N;
+            for (dst, &val) in buf[..byte_len].chunks_exact_mut(N).zip(chunk) {
+                dst.copy_from_slice(&to_bytes(val));
+            }
+            self.writer.write_all(&buf[..byte_len])?;
+        }
         Ok(())
     }
 
@@ -335,17 +382,42 @@ impl<W: Write> Encoder<W> {
     }
 
     fn write_array_single_primitive(&mut self, rec: &ArraySinglePrimitive) -> Result<()> {
-        let length = usize_to_i32(rec.element_values.len(), "ArraySinglePrimitive length")?;
-        for val in &rec.element_values {
-            check_primitive_type(rec.primitive_type_enum, val)?;
-        }
+        let length = usize_to_i32(rec.values.len(), "ArraySinglePrimitive length")?;
         self.write_i32(rec.object_id)?;
         self.write_i32(length)?;
-        self.write_u8(rec.primitive_type_enum as u8)?;
-        for val in &rec.element_values {
-            self.write_primitive_value(val)?;
+        self.write_u8(rec.values.primitive_type() as u8)?;
+
+        match &rec.values {
+            PrimitiveArray::Boolean(v) => self.write_fixed_array(v, |b| [u8::from(b)]),
+            PrimitiveArray::Byte(v) => {
+                self.writer.write_all(v)?;
+                Ok(())
+            }
+            PrimitiveArray::SByte(v) => self.write_fixed_array(v, |b| [b as u8]),
+            PrimitiveArray::Int16(v) => self.write_fixed_array(v, i16::to_le_bytes),
+            PrimitiveArray::UInt16(v) => self.write_fixed_array(v, u16::to_le_bytes),
+            PrimitiveArray::Int32(v) => self.write_fixed_array(v, i32::to_le_bytes),
+            PrimitiveArray::UInt32(v) => self.write_fixed_array(v, u32::to_le_bytes),
+            PrimitiveArray::Single(v) => self.write_fixed_array(v, f32::to_le_bytes),
+            PrimitiveArray::Int64(v) => self.write_fixed_array(v, i64::to_le_bytes),
+            PrimitiveArray::UInt64(v) => self.write_fixed_array(v, u64::to_le_bytes),
+            PrimitiveArray::Double(v) => self.write_fixed_array(v, f64::to_le_bytes),
+            PrimitiveArray::TimeSpan(v) => self.write_fixed_array(v, i64::to_le_bytes),
+            PrimitiveArray::DateTime(v) => self.write_fixed_array(v, u64::to_le_bytes),
+            PrimitiveArray::Char(v) => {
+                for &c in v {
+                    self.write_utf8_char(c)?;
+                }
+                Ok(())
+            }
+            PrimitiveArray::Decimal(v) | PrimitiveArray::String(v) => {
+                for s in v {
+                    self.write_length_prefixed_string(s)?;
+                }
+                Ok(())
+            }
+            PrimitiveArray::Null(_) => Ok(()),
         }
-        Ok(())
     }
 
     fn write_array_single_string(&mut self, rec: &ArraySingleString) -> Result<()> {
@@ -434,6 +506,7 @@ impl<W: Write> Encoder<W> {
 
     // --- Value encoders ---
 
+    #[inline]
     fn write_primitive_value(&mut self, val: &PrimitiveValue) -> Result<()> {
         match val {
             PrimitiveValue::Boolean(b) => self.write_u8(u8::from(*b)),
@@ -479,6 +552,7 @@ fn check_primitive_type(expected: PrimitiveType, value: &PrimitiveValue) -> Resu
     Ok(())
 }
 
+#[inline]
 fn usize_to_i32(len: usize, context: &'static str) -> Result<i32> {
     i32::try_from(len).map_err(|_| Error::InvalidLength {
         context,

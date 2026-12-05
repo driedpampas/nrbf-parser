@@ -436,13 +436,91 @@ pub struct ArraySingleObject {
     pub element_values: Vec<ObjectValue>,
 }
 
+/// Packed homogeneous primitive array backing [`ArraySinglePrimitive`].
+///
+/// Storing a typed `Vec<T>` per discriminant guarantees element homogeneity at
+/// compile time, avoids per-element enum padding overhead, and enables bulk I/O.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum PrimitiveArray {
+    Boolean(Vec<bool>),
+    Byte(Vec<u8>),
+    Char(Vec<char>),
+    Decimal(Vec<String>),
+    Double(Vec<f64>),
+    Int16(Vec<i16>),
+    Int32(Vec<i32>),
+    Int64(Vec<i64>),
+    SByte(Vec<i8>),
+    Single(Vec<f32>),
+    TimeSpan(Vec<i64>),
+    DateTime(Vec<u64>),
+    UInt16(Vec<u16>),
+    UInt32(Vec<u32>),
+    UInt64(Vec<u64>),
+    String(Vec<String>),
+    Null(usize),
+}
+
+impl PrimitiveArray {
+    /// Returns the matching [`PrimitiveType`] tag for this array.
+    pub const fn primitive_type(&self) -> PrimitiveType {
+        match self {
+            Self::Boolean(_) => PrimitiveType::Boolean,
+            Self::Byte(_) => PrimitiveType::Byte,
+            Self::Char(_) => PrimitiveType::Char,
+            Self::Decimal(_) => PrimitiveType::Decimal,
+            Self::Double(_) => PrimitiveType::Double,
+            Self::Int16(_) => PrimitiveType::Int16,
+            Self::Int32(_) => PrimitiveType::Int32,
+            Self::Int64(_) => PrimitiveType::Int64,
+            Self::SByte(_) => PrimitiveType::SByte,
+            Self::Single(_) => PrimitiveType::Single,
+            Self::TimeSpan(_) => PrimitiveType::TimeSpan,
+            Self::DateTime(_) => PrimitiveType::DateTime,
+            Self::UInt16(_) => PrimitiveType::UInt16,
+            Self::UInt32(_) => PrimitiveType::UInt32,
+            Self::UInt64(_) => PrimitiveType::UInt64,
+            Self::String(_) => PrimitiveType::String,
+            Self::Null(_) => PrimitiveType::Null,
+        }
+    }
+
+    /// Returns the number of elements in this array.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Boolean(v) => v.len(),
+            Self::Byte(v) => v.len(),
+            Self::Char(v) => v.len(),
+            Self::Decimal(v) => v.len(),
+            Self::Double(v) => v.len(),
+            Self::Int16(v) => v.len(),
+            Self::Int32(v) => v.len(),
+            Self::Int64(v) => v.len(),
+            Self::SByte(v) => v.len(),
+            Self::Single(v) => v.len(),
+            Self::TimeSpan(v) => v.len(),
+            Self::DateTime(v) => v.len(),
+            Self::UInt16(v) => v.len(),
+            Self::UInt32(v) => v.len(),
+            Self::UInt64(v) => v.len(),
+            Self::String(v) => v.len(),
+            Self::Null(n) => *n,
+        }
+    }
+
+    /// Returns `true` if this array contains no elements.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// MS-NRBF `ArraySinglePrimitive` record (section 2.4.3.3).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ArraySinglePrimitive {
     pub object_id: i32,
-    pub primitive_type_enum: PrimitiveType,
-    pub element_values: Vec<PrimitiveValue>,
+    pub values: PrimitiveArray,
 }
 
 /// MS-NRBF `ArraySingleString` record (section 2.4.3.4).

@@ -97,6 +97,10 @@ pub enum Error {
         actual: PrimitiveType,
     },
 
+    /// Nesting depth exceeded the configured decoder limit.
+    #[error("maximum nesting depth exceeded ({0})")]
+    MaxDepthExceeded(usize),
+
     /// Interleaved JSON payload did not match the expected structure.
     #[error("invalid interleaved JSON: {0}")]
     InvalidInterleaved(String),

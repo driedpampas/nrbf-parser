@@ -28,6 +28,7 @@ use crate::records::*;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Converts a slice of MS-NRBF records into an interleaved JSON array.
 pub fn to_interleaved(records: &[Record]) -> Value {
@@ -52,18 +53,25 @@ pub fn from_interleaved(value: &Value) -> Result<Vec<Record>> {
 
 fn record_to_value(record: &Record) -> Value {
     match record {
-        Record::SerializationHeader(h) => json!({
-            "$record": "SerializationHeader",
-            "root_id": h.root_id,
-            "header_id": h.header_id,
-            "major_version": h.major_version,
-            "minor_version": h.minor_version,
-        }),
-        Record::BinaryLibrary(l) => json!({
-            "$record": "BinaryLibrary",
-            "library_id": l.library_id,
-            "library_name": l.library_name,
-        }),
+        Record::SerializationHeader(h) => {
+            let mut map = Map::with_capacity(5);
+            map.insert(
+                "$record".into(),
+                Value::String("SerializationHeader".into()),
+            );
+            map.insert("root_id".into(), Value::from(h.root_id));
+            map.insert("header_id".into(), Value::from(h.header_id));
+            map.insert("major_version".into(), Value::from(h.major_version));
+            map.insert("minor_version".into(), Value::from(h.minor_version));
+            Value::Object(map)
+        }
+        Record::BinaryLibrary(l) => {
+            let mut map = Map::with_capacity(3);
+            map.insert("$record".into(), Value::String("BinaryLibrary".into()));
+            map.insert("library_id".into(), Value::from(l.library_id));
+            map.insert("library_name".into(), Value::String(l.library_name.clone()));
+            Value::Object(map)
+        }
         Record::ClassWithMembersAndTypes(c) => class_to_value(
             "ClassWithMembersAndTypes",
             &c.class_info,
@@ -92,66 +100,114 @@ fn record_to_value(record: &Record) -> Value {
             None,
             &c.member_values,
         ),
-        Record::ClassWithId(c) => json!({
-            "$record": "ClassWithId",
-            "object_id": c.object_id,
-            "metadata_id": c.metadata_id,
-            "$values": c.member_values.iter().map(object_value_to_json).collect::<Vec<_>>(),
-        }),
-        Record::BinaryObjectString { object_id, value } => json!({
-            "$record": "BinaryObjectString",
-            "object_id": object_id,
-            "value": value,
-        }),
-        Record::BinaryArray(a) => json!({
-            "$record": "BinaryArray",
-            "object_id": a.object_id,
-            "binary_array_type": a.binary_array_type,
-            "lengths": a.lengths,
-            "lower_bounds": a.lower_bounds,
-            "type_enum": a.type_enum,
-            "additional_type_info": a.additional_type_info,
-            "$values": a.element_values.iter().map(object_value_to_json).collect::<Vec<_>>(),
-        }),
-        Record::ArraySingleObject(a) => json!({
-            "$record": "ArraySingleObject",
-            "object_id": a.object_id,
-            "length": a.length,
-            "$values": a.element_values.iter().map(object_value_to_json).collect::<Vec<_>>(),
-        }),
-        Record::ArraySinglePrimitive(a) => json!({
-            "$record": "ArraySinglePrimitive",
-            "object_id": a.object_id,
-            "primitive_type_enum": a.primitive_type_enum,
-            "$values": a.element_values.iter().map(primitive_value_to_json).collect::<Vec<_>>(),
-        }),
-        Record::ArraySingleString(a) => json!({
-            "$record": "ArraySingleString",
-            "object_id": a.object_id,
-            "length": a.length,
-            "$values": a.element_values.iter().map(object_value_to_json).collect::<Vec<_>>(),
-        }),
+        Record::ClassWithId(c) => {
+            let mut map = Map::with_capacity(4);
+            map.insert("$record".into(), Value::String("ClassWithId".into()));
+            map.insert("object_id".into(), Value::from(c.object_id));
+            map.insert("metadata_id".into(), Value::from(c.metadata_id));
+            map.insert(
+                "$values".into(),
+                Value::Array(c.member_values.iter().map(object_value_to_json).collect()),
+            );
+            Value::Object(map)
+        }
+        Record::BinaryObjectString { object_id, value } => {
+            let mut map = Map::with_capacity(3);
+            map.insert("$record".into(), Value::String("BinaryObjectString".into()));
+            map.insert("object_id".into(), Value::from(*object_id));
+            map.insert("value".into(), Value::String(value.clone()));
+            Value::Object(map)
+        }
+        Record::BinaryArray(a) => {
+            let mut map = Map::with_capacity(8);
+            map.insert("$record".into(), Value::String("BinaryArray".into()));
+            map.insert("object_id".into(), Value::from(a.object_id));
+            map.insert("binary_array_type".into(), json!(a.binary_array_type));
+            map.insert("lengths".into(), json!(a.lengths));
+            map.insert("lower_bounds".into(), json!(a.lower_bounds));
+            map.insert("type_enum".into(), json!(a.type_enum));
+            map.insert("additional_type_info".into(), json!(a.additional_type_info));
+            map.insert(
+                "$values".into(),
+                Value::Array(a.element_values.iter().map(object_value_to_json).collect()),
+            );
+            Value::Object(map)
+        }
+        Record::ArraySingleObject(a) => {
+            let mut map = Map::with_capacity(4);
+            map.insert("$record".into(), Value::String("ArraySingleObject".into()));
+            map.insert("object_id".into(), Value::from(a.object_id));
+            map.insert("length".into(), Value::from(a.length));
+            map.insert(
+                "$values".into(),
+                Value::Array(a.element_values.iter().map(object_value_to_json).collect()),
+            );
+            Value::Object(map)
+        }
+        Record::ArraySinglePrimitive(a) => {
+            let mut map = Map::with_capacity(4);
+            map.insert(
+                "$record".into(),
+                Value::String("ArraySinglePrimitive".into()),
+            );
+            map.insert("object_id".into(), Value::from(a.object_id));
+            map.insert(
+                "primitive_type_enum".into(),
+                json!(a.values.primitive_type()),
+            );
+            map.insert("$values".into(), primitive_array_to_json(&a.values));
+            Value::Object(map)
+        }
+        Record::ArraySingleString(a) => {
+            let mut map = Map::with_capacity(4);
+            map.insert("$record".into(), Value::String("ArraySingleString".into()));
+            map.insert("object_id".into(), Value::from(a.object_id));
+            map.insert("length".into(), Value::from(a.length));
+            map.insert(
+                "$values".into(),
+                Value::Array(a.element_values.iter().map(object_value_to_json).collect()),
+            );
+            Value::Object(map)
+        }
         Record::MemberPrimitiveTyped {
             primitive_type_enum,
             value,
-        } => json!({
-            "$record": "MemberPrimitiveTyped",
-            "primitive_type_enum": primitive_type_enum,
-            "value": primitive_value_to_json(value),
-        }),
-        Record::MemberReference { id_ref } => json!({
-            "$record": "MemberReference",
-            "id_ref": id_ref,
-        }),
-        Record::ObjectNull => json!({ "$record": "ObjectNull" }),
-        Record::ObjectNullMultiple(n) => json!({
-            "$record": "ObjectNullMultiple",
-            "null_count": n.null_count,
-        }),
-        Record::ObjectNullMultiple256(n) => json!({
-            "$record": "ObjectNullMultiple256",
-            "null_count": n.null_count,
-        }),
+        } => {
+            let mut map = Map::with_capacity(3);
+            map.insert(
+                "$record".into(),
+                Value::String("MemberPrimitiveTyped".into()),
+            );
+            map.insert("primitive_type_enum".into(), json!(primitive_type_enum));
+            map.insert("value".into(), primitive_value_to_json(value));
+            Value::Object(map)
+        }
+        Record::MemberReference { id_ref } => {
+            let mut map = Map::with_capacity(2);
+            map.insert("$record".into(), Value::String("MemberReference".into()));
+            map.insert("id_ref".into(), Value::from(*id_ref));
+            Value::Object(map)
+        }
+        Record::ObjectNull => {
+            let mut map = Map::with_capacity(1);
+            map.insert("$record".into(), Value::String("ObjectNull".into()));
+            Value::Object(map)
+        }
+        Record::ObjectNullMultiple(n) => {
+            let mut map = Map::with_capacity(2);
+            map.insert("$record".into(), Value::String("ObjectNullMultiple".into()));
+            map.insert("null_count".into(), Value::from(n.null_count));
+            Value::Object(map)
+        }
+        Record::ObjectNullMultiple256(n) => {
+            let mut map = Map::with_capacity(2);
+            map.insert(
+                "$record".into(),
+                Value::String("ObjectNullMultiple256".into()),
+            );
+            map.insert("null_count".into(), Value::from(n.null_count));
+            Value::Object(map)
+        }
         Record::BinaryMethodCall(m) => json!({
             "$record": "BinaryMethodCall",
             "message_flags": m.message_flags.bits(),
@@ -167,7 +223,11 @@ fn record_to_value(record: &Record) -> Value {
             "call_context": m.call_context,
             "args": m.args.as_ref().map(|args| args.iter().map(value_with_code_to_json).collect::<Vec<_>>()),
         }),
-        Record::MessageEnd => json!({ "$record": "MessageEnd" }),
+        Record::MessageEnd => {
+            let mut map = Map::with_capacity(1);
+            map.insert("$record".into(), Value::String("MessageEnd".into()));
+            Value::Object(map)
+        }
     }
 }
 
@@ -178,12 +238,13 @@ fn class_to_value(
     member_type_info: Option<&MemberTypeInfo>,
     member_values: &[ObjectValue],
 ) -> Value {
-    let mut map = Map::new();
+    let extra = 3 + usize::from(library_id.is_some()) + usize::from(member_type_info.is_some());
+    let mut map = Map::with_capacity(extra + info.member_names.len());
     map.insert("$record".into(), Value::String(record_name.into()));
     map.insert("$type".into(), Value::String(info.name.clone()));
-    map.insert("$id".into(), json!(info.object_id));
+    map.insert("$id".into(), Value::from(info.object_id));
     if let Some(lib_id) = library_id {
-        map.insert("$library_id".into(), json!(lib_id));
+        map.insert("$library_id".into(), Value::from(lib_id));
     }
     if let Some(mti) = member_type_info {
         map.insert("$member_type_info".into(), json!(mti));
@@ -195,12 +256,13 @@ fn class_to_value(
 }
 
 fn value_with_code_to_json(vwc: &ValueWithCode) -> Value {
-    json!({
-        "primitive_type_enum": vwc.primitive_type_enum,
-        "value": primitive_value_to_json(&vwc.value),
-    })
+    let mut map = Map::with_capacity(2);
+    map.insert("primitive_type_enum".into(), json!(vwc.primitive_type_enum));
+    map.insert("value".into(), primitive_value_to_json(&vwc.value));
+    Value::Object(map)
 }
 
+#[inline]
 fn object_value_to_json(val: &ObjectValue) -> Value {
     match val {
         ObjectValue::Primitive(p) => primitive_value_to_json(p),
@@ -208,33 +270,66 @@ fn object_value_to_json(val: &ObjectValue) -> Value {
     }
 }
 
+#[inline]
 fn primitive_value_to_json(val: &PrimitiveValue) -> Value {
     match val {
         PrimitiveValue::Boolean(b) => Value::Bool(*b),
-        PrimitiveValue::Byte(b) => json!(b),
+        PrimitiveValue::Byte(b) => Value::from(*b),
         PrimitiveValue::Char(c) => Value::String(c.to_string()),
         PrimitiveValue::Decimal(s) => Value::String(s.clone()),
-        PrimitiveValue::Double(f) => json!(f),
-        PrimitiveValue::Int16(i) => json!(i),
-        PrimitiveValue::Int32(i) => json!(i),
-        PrimitiveValue::Int64(i) => json!(i),
-        PrimitiveValue::SByte(i) => json!(i),
-        PrimitiveValue::Single(f) => json!(f),
-        PrimitiveValue::TimeSpan(i) => json!(i),
-        PrimitiveValue::DateTime(u) => json!(u),
-        PrimitiveValue::UInt16(u) => json!(u),
-        PrimitiveValue::UInt32(u) => json!(u),
-        PrimitiveValue::UInt64(u) => json!(u),
+        PrimitiveValue::Double(f) => Value::from(*f),
+        PrimitiveValue::Int16(i) => Value::from(*i),
+        PrimitiveValue::Int32(i) => Value::from(*i),
+        PrimitiveValue::Int64(i) => Value::from(*i),
+        PrimitiveValue::SByte(i) => Value::from(*i),
+        PrimitiveValue::Single(f) => Value::from(*f),
+        PrimitiveValue::TimeSpan(i) => Value::from(*i),
+        PrimitiveValue::DateTime(u) => Value::from(*u),
+        PrimitiveValue::UInt16(u) => Value::from(*u),
+        PrimitiveValue::UInt32(u) => Value::from(*u),
+        PrimitiveValue::UInt64(u) => Value::from(*u),
         PrimitiveValue::String(s) => Value::String(s.clone()),
         PrimitiveValue::Null => Value::Null,
     }
 }
 
+fn primitive_array_to_json(arr: &PrimitiveArray) -> Value {
+    let values = match arr {
+        PrimitiveArray::Boolean(v) => v.iter().map(|&b| Value::Bool(b)).collect(),
+        PrimitiveArray::Byte(v) => v.iter().map(|&b| Value::from(b)).collect(),
+        PrimitiveArray::Char(v) => v.iter().map(|c| Value::String(c.to_string())).collect(),
+        PrimitiveArray::Decimal(v) | PrimitiveArray::String(v) => {
+            v.iter().map(|s| Value::String(s.clone())).collect()
+        }
+        PrimitiveArray::Double(v) => v.iter().map(|&f| Value::from(f)).collect(),
+        PrimitiveArray::Int16(v) => v.iter().map(|&i| Value::from(i)).collect(),
+        PrimitiveArray::Int32(v) => v.iter().map(|&i| Value::from(i)).collect(),
+        PrimitiveArray::Int64(v) | PrimitiveArray::TimeSpan(v) => {
+            v.iter().map(|&i| Value::from(i)).collect()
+        }
+        PrimitiveArray::SByte(v) => v.iter().map(|&i| Value::from(i)).collect(),
+        PrimitiveArray::Single(v) => v.iter().map(|&f| Value::from(f)).collect(),
+        PrimitiveArray::UInt16(v) => v.iter().map(|&u| Value::from(u)).collect(),
+        PrimitiveArray::UInt32(v) => v.iter().map(|&u| Value::from(u)).collect(),
+        PrimitiveArray::UInt64(v) | PrimitiveArray::DateTime(v) => {
+            v.iter().map(|&u| Value::from(u)).collect()
+        }
+        PrimitiveArray::Null(n) => vec![Value::Null; *n],
+    };
+    Value::Array(values)
+}
+
 // --- Deserialization (interleaved JSON -> Record) ---
+
+#[derive(Clone, Copy)]
+enum MemberKind {
+    Primitive(PrimitiveType),
+    Record,
+}
 
 #[derive(Default)]
 struct InterleavedDeserializer {
-    metadata_registry: HashMap<i32, MemberTypeInfo>,
+    metadata_registry: HashMap<i32, Arc<[MemberKind]>>,
 }
 
 impl InterleavedDeserializer {
@@ -258,14 +353,12 @@ impl InterleavedDeserializer {
                 let member_type_info: MemberTypeInfo = parse_serde_field(obj, "$member_type_info")?;
                 let library_id = require_i32(obj, "$library_id")?;
 
+                let kinds = compile_member_kinds(&member_type_info)?;
                 self.metadata_registry
-                    .insert(class_info.object_id, member_type_info.clone());
+                    .insert(class_info.object_id, Arc::clone(&kinds));
 
-                let member_values = self.parse_typed_member_values(
-                    obj,
-                    &class_info.member_names,
-                    &member_type_info,
-                )?;
+                let member_values =
+                    self.parse_typed_member_values(obj, &class_info.member_names, &kinds)?;
                 Ok(Record::ClassWithMembersAndTypes(ClassWithMembersAndTypes {
                     class_info,
                     member_type_info,
@@ -277,14 +370,12 @@ impl InterleavedDeserializer {
                 let class_info = parse_class_info(obj)?;
                 let member_type_info: MemberTypeInfo = parse_serde_field(obj, "$member_type_info")?;
 
+                let kinds = compile_member_kinds(&member_type_info)?;
                 self.metadata_registry
-                    .insert(class_info.object_id, member_type_info.clone());
+                    .insert(class_info.object_id, Arc::clone(&kinds));
 
-                let member_values = self.parse_typed_member_values(
-                    obj,
-                    &class_info.member_names,
-                    &member_type_info,
-                )?;
+                let member_values =
+                    self.parse_typed_member_values(obj, &class_info.member_names, &kinds)?;
                 Ok(Record::SystemClassWithMembersAndTypes(
                     SystemClassWithMembersAndTypes {
                         class_info,
@@ -319,25 +410,17 @@ impl InterleavedDeserializer {
                 let vals = require_array(obj, "$values")?;
 
                 let member_values =
-                    if let Some(mti) = self.metadata_registry.get(&metadata_id).cloned() {
-                        if vals.len() != mti.binary_type_enums.len()
-                            || vals.len() != mti.additional_infos.len()
-                        {
+                    if let Some(kinds) = self.metadata_registry.get(&metadata_id).cloned() {
+                        if vals.len() != kinds.len() {
                             return Err(Error::LengthMismatch {
                                 context: "ClassWithId $values",
-                                expected: mti.binary_type_enums.len(),
+                                expected: kinds.len(),
                                 actual: vals.len(),
                             });
                         }
                         vals.iter()
-                            .enumerate()
-                            .map(|(i, v)| {
-                                self.json_to_typed_value(
-                                    v,
-                                    mti.binary_type_enums[i],
-                                    &mti.additional_infos[i],
-                                )
-                            })
+                            .zip(kinds.iter())
+                            .map(|(v, &kind)| self.json_to_kind_value(v, kind))
                             .collect::<Result<Vec<_>>>()?
                     } else {
                         vals.iter()
@@ -366,9 +449,17 @@ impl InterleavedDeserializer {
                     parse_serde_field(obj, "additional_type_info")?;
                 let vals = require_array(obj, "$values")?;
 
+                let kind = match type_enum {
+                    BinaryType::Primitive => match additional_type_info {
+                        AdditionalTypeInfo::Primitive(pt) => MemberKind::Primitive(pt),
+                        _ => return Err(Error::MissingPrimitiveTypeInfo),
+                    },
+                    _ => MemberKind::Record,
+                };
+
                 let element_values = vals
                     .iter()
-                    .map(|v| self.json_to_typed_value(v, type_enum, &additional_type_info))
+                    .map(|v| self.json_to_kind_value(v, kind))
                     .collect::<Result<Vec<_>>>()?;
 
                 Ok(Record::BinaryArray(BinaryArray {
@@ -398,14 +489,11 @@ impl InterleavedDeserializer {
                 let object_id = require_i32(obj, "object_id")?;
                 let primitive_type_enum: PrimitiveType =
                     parse_serde_field(obj, "primitive_type_enum")?;
-                let element_values = require_array(obj, "$values")?
-                    .iter()
-                    .map(|v| json_to_primitive_value(v, primitive_type_enum))
-                    .collect::<Result<Vec<_>>>()?;
+                let raw_values = require_array(obj, "$values")?;
+                let values = json_to_primitive_array(raw_values, primitive_type_enum)?;
                 Ok(Record::ArraySinglePrimitive(ArraySinglePrimitive {
                     object_id,
-                    primitive_type_enum,
-                    element_values,
+                    values,
                 }))
             }
             "ArraySingleString" => {
@@ -481,28 +569,22 @@ impl InterleavedDeserializer {
         &mut self,
         obj: &Map<String, Value>,
         member_names: &[String],
-        mti: &MemberTypeInfo,
+        kinds: &[MemberKind],
     ) -> Result<Vec<ObjectValue>> {
-        if member_names.len() != mti.binary_type_enums.len()
-            || member_names.len() != mti.additional_infos.len()
-        {
+        if member_names.len() != kinds.len() {
             return Err(Error::LengthMismatch {
                 context: "class member_type_info",
                 expected: member_names.len(),
-                actual: mti.binary_type_enums.len(),
+                actual: kinds.len(),
             });
         }
 
         let mut values = Vec::with_capacity(member_names.len());
-        for (i, name) in member_names.iter().enumerate() {
+        for (name, &kind) in member_names.iter().zip(kinds) {
             let val = obj.get(name).ok_or_else(|| {
                 Error::InvalidInterleaved(format!("missing class field {name:?}"))
             })?;
-            values.push(self.json_to_typed_value(
-                val,
-                mti.binary_type_enums[i],
-                &mti.additional_infos[i],
-            )?);
+            values.push(self.json_to_kind_value(val, kind)?);
         }
         Ok(values)
     }
@@ -522,23 +604,17 @@ impl InterleavedDeserializer {
         Ok(values)
     }
 
-    fn json_to_typed_value(
-        &mut self,
-        val: &Value,
-        bt: BinaryType,
-        add_info: &AdditionalTypeInfo,
-    ) -> Result<ObjectValue> {
-        match bt {
-            BinaryType::Primitive => match add_info {
-                AdditionalTypeInfo::Primitive(pt) => {
-                    Ok(ObjectValue::Primitive(json_to_primitive_value(val, *pt)?))
-                }
-                _ => Err(Error::MissingPrimitiveTypeInfo),
-            },
-            _ => self.json_to_object_value(val),
+    #[inline]
+    fn json_to_kind_value(&mut self, val: &Value, kind: MemberKind) -> Result<ObjectValue> {
+        match kind {
+            MemberKind::Primitive(pt) => {
+                Ok(ObjectValue::Primitive(json_to_primitive_value(val, pt)?))
+            }
+            MemberKind::Record => self.json_to_object_value(val),
         }
     }
 
+    #[inline]
     fn json_to_object_value(&mut self, val: &Value) -> Result<ObjectValue> {
         if val.is_null() {
             return Ok(ObjectValue::Record(Box::new(Record::ObjectNull)));
@@ -549,6 +625,28 @@ impl InterleavedDeserializer {
 }
 
 // --- Parsing helpers ---
+
+fn compile_member_kinds(mti: &MemberTypeInfo) -> Result<Arc<[MemberKind]>> {
+    if mti.binary_type_enums.len() != mti.additional_infos.len() {
+        return Err(Error::LengthMismatch {
+            context: "MemberTypeInfo additional_infos",
+            expected: mti.binary_type_enums.len(),
+            actual: mti.additional_infos.len(),
+        });
+    }
+    let mut kinds = Vec::with_capacity(mti.binary_type_enums.len());
+    for (&bt, add_info) in mti.binary_type_enums.iter().zip(&mti.additional_infos) {
+        let kind = match bt {
+            BinaryType::Primitive => match add_info {
+                AdditionalTypeInfo::Primitive(pt) => MemberKind::Primitive(*pt),
+                _ => return Err(Error::MissingPrimitiveTypeInfo),
+            },
+            _ => MemberKind::Record,
+        };
+        kinds.push(kind);
+    }
+    Ok(Arc::from(kinds))
+}
 
 fn parse_class_info(obj: &Map<String, Value>) -> Result<ClassInfo> {
     let name = require_str(obj, "$type")?.to_string();
@@ -600,6 +698,148 @@ fn parse_optional_args(obj: &Map<String, Value>, key: &str) -> Result<Option<Vec
     }
 }
 
+fn json_to_primitive_array(vals: &[Value], pt: PrimitiveType) -> Result<PrimitiveArray> {
+    match pt {
+        PrimitiveType::Boolean => vals
+            .iter()
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| Error::InvalidInterleaved("expected boolean".into()))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::Boolean),
+        PrimitiveType::Byte => vals
+            .iter()
+            .map(|v| {
+                parse_u64(v, "Byte")
+                    .and_then(|n| u8::try_from(n).map_err(|_| out_of_range("Byte", n)))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::Byte),
+        PrimitiveType::SByte => vals
+            .iter()
+            .map(|v| {
+                parse_i64(v, "SByte")
+                    .and_then(|n| i8::try_from(n).map_err(|_| out_of_range("SByte", n)))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::SByte),
+        PrimitiveType::Char => vals
+            .iter()
+            .map(parse_char)
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::Char),
+        PrimitiveType::Decimal => vals
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| Error::InvalidInterleaved("expected decimal string".into()))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::Decimal),
+        PrimitiveType::Single => vals
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .map(|f| f as f32)
+                    .ok_or_else(|| Error::InvalidInterleaved("expected f32 number".into()))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::Single),
+        PrimitiveType::Double => vals
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .ok_or_else(|| Error::InvalidInterleaved("expected f64 number".into()))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::Double),
+        PrimitiveType::Int16 => vals
+            .iter()
+            .map(|v| {
+                parse_i64(v, "Int16")
+                    .and_then(|n| i16::try_from(n).map_err(|_| out_of_range("Int16", n)))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::Int16),
+        PrimitiveType::Int32 => vals
+            .iter()
+            .map(|v| {
+                parse_i64(v, "Int32")
+                    .and_then(|n| i32::try_from(n).map_err(|_| out_of_range("Int32", n)))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::Int32),
+        PrimitiveType::Int64 => vals
+            .iter()
+            .map(|v| parse_i64(v, "Int64"))
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::Int64),
+        PrimitiveType::TimeSpan => vals
+            .iter()
+            .map(|v| parse_i64(v, "TimeSpan"))
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::TimeSpan),
+        PrimitiveType::DateTime => vals
+            .iter()
+            .map(|v| parse_u64(v, "DateTime"))
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::DateTime),
+        PrimitiveType::UInt16 => vals
+            .iter()
+            .map(|v| {
+                parse_u64(v, "UInt16")
+                    .and_then(|n| u16::try_from(n).map_err(|_| out_of_range("UInt16", n)))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::UInt16),
+        PrimitiveType::UInt32 => vals
+            .iter()
+            .map(|v| {
+                parse_u64(v, "UInt32")
+                    .and_then(|n| u32::try_from(n).map_err(|_| out_of_range("UInt32", n)))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::UInt32),
+        PrimitiveType::UInt64 => vals
+            .iter()
+            .map(|v| parse_u64(v, "UInt64"))
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::UInt64),
+        PrimitiveType::String => vals
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| Error::InvalidInterleaved("expected string".into()))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(PrimitiveArray::String),
+        PrimitiveType::Null => {
+            for v in vals {
+                if !v.is_null() {
+                    return Err(Error::InvalidInterleaved("expected null".into()));
+                }
+            }
+            Ok(PrimitiveArray::Null(vals.len()))
+        }
+    }
+}
+
+fn parse_char(v: &Value) -> Result<char> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| Error::InvalidInterleaved("expected single-char string".into()))?;
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(c),
+        _ => Err(Error::InvalidInterleaved(format!(
+            "expected single-char string, got {s:?}"
+        ))),
+    }
+}
+
 fn json_to_primitive_value(v: &Value, pt: PrimitiveType) -> Result<PrimitiveValue> {
     match pt {
         PrimitiveType::Boolean => v
@@ -612,18 +852,7 @@ fn json_to_primitive_value(v: &Value, pt: PrimitiveType) -> Result<PrimitiveValu
         PrimitiveType::SByte => parse_i64(v, "SByte")
             .and_then(|n| i8::try_from(n).map_err(|_| out_of_range("SByte", n)))
             .map(PrimitiveValue::SByte),
-        PrimitiveType::Char => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| Error::InvalidInterleaved("expected single-char string".into()))?;
-            let mut chars = s.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) => Ok(PrimitiveValue::Char(c)),
-                _ => Err(Error::InvalidInterleaved(format!(
-                    "expected single-char string, got {s:?}"
-                ))),
-            }
-        }
+        PrimitiveType::Char => parse_char(v).map(PrimitiveValue::Char),
         PrimitiveType::Decimal => v
             .as_str()
             .map(|s| PrimitiveValue::Decimal(s.to_string()))
@@ -707,7 +936,7 @@ fn require_u8(obj: &Map<String, Value>, key: &str) -> Result<u8> {
 
 fn parse_serde_field<T: DeserializeOwned>(obj: &Map<String, Value>, key: &str) -> Result<T> {
     let raw = require_field(obj, key)?;
-    serde_json::from_value(raw.clone())
+    T::deserialize(raw)
         .map_err(|e| Error::InvalidInterleaved(format!("invalid field {key:?}: {e}")))
 }
 
