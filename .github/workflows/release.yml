@@ -1,4 +1,5 @@
 name: Publish to crates.io
+
 on:
   push:
     tags:
@@ -15,5 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust
         run: rustup update stable && rustup default stable
+      - name: Run tests
+        run: cargo test --all-features && cargo test --no-default-features
       - name: Publish
         run: cargo publish

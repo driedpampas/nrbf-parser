@@ -1,4 +1,4 @@
-// nrbf-parser - A high-performance MS-NRBF binary parser and encoder.
+// nrbf-parser - A MS-NRBF binary parser and encoder.
 // Copyright (C) 2026  driedpampas@proton.me
 //
 // This program is free software: you can redistribute it and/or modify
@@ -14,31 +14,32 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+//! Binary decoder for MS-NRBF streams.
+
 use crate::error::{Error, Result};
 use crate::records::*;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{self, Read};
 
-/// A decoder for MS-NRBF binary streams.
-pub struct Decoder<R: Read> {
-    reader: R,
-    metadata_registry: HashMap<i32, ClassInfoWithTypes>,
-    /// Registry of libraries by ID.
-    pub library_registry: HashMap<i32, String>,
-    /// Current offset in the stream.
-    pub offset: usize,
+const MAX_PREALLOC_ELEMENTS: usize = 4_096;
+const MAX_PREALLOC_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+struct ClassMetadata {
+    member_count: usize,
+    member_type_info: Option<MemberTypeInfo>,
 }
 
-/// Metadata for a class including its types if available.
-#[derive(Clone)]
-pub struct ClassInfoWithTypes {
-    pub class_info: ClassInfo,
-    pub member_type_info: Option<MemberTypeInfo>,
-    pub library_id: Option<i32>,
+/// Streaming decoder for MS-NRBF binary payloads.
+pub struct Decoder<R: Read> {
+    reader: R,
+    metadata_registry: HashMap<i32, ClassMetadata>,
+    library_registry: HashMap<i32, String>,
+    offset: usize,
 }
 
 impl<R: Read> Decoder<R> {
-    /// Creates a new decoder from a reader.
+    /// Creates a new decoder wrapping `reader`.
     pub fn new(reader: R) -> Self {
         Self {
             reader,
@@ -48,139 +49,227 @@ impl<R: Read> Decoder<R> {
         }
     }
 
+    /// Returns the number of bytes consumed from the underlying reader so far.
+    pub fn position(&self) -> usize {
+        self.offset
+    }
+
+    /// Returns all `BinaryLibrary` records seen so far, keyed by `library_id`.
+    pub fn libraries(&self) -> &HashMap<i32, String> {
+        &self.library_registry
+    }
+
+    /// Consumes the decoder and returns the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
     /// Decodes the next record from the stream.
     ///
-    /// Returns `Ok(Some(record))` if a record was successfully read,
-    /// `Ok(None)` if the end of the stream was reached,
-    /// or an `Err` if parsing failed.
+    /// Returns `Ok(None)` only when the reader reaches clean EOF at a record boundary.
+    /// Any other I/O failure is propagated as `Err(Error::Io(_))`.
     pub fn decode_next(&mut self) -> Result<Option<Record>> {
-        let mut header = [0u8; 1];
-        if self.reader.read_exact(&mut header).is_err() {
-            return Ok(None);
+        let mut tag = [0u8; 1];
+        match self.reader.read_exact(&mut tag) {
+            Ok(()) => self.offset += 1,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(Error::Io(e)),
         }
-        self.offset += 1;
 
-        let record_type = RecordType::try_from(header[0])?;
-        match record_type {
+        let record_type = RecordType::try_from(tag[0])?;
+        let record = match record_type {
             RecordType::SerializedStreamHeader => {
-                let rec = self.read_serialization_header()?;
-                Ok(Some(Record::SerializationHeader(rec)))
+                Record::SerializationHeader(self.read_serialization_header()?)
             }
             RecordType::BinaryLibrary => {
                 let lib = self.read_binary_library()?;
                 self.library_registry
                     .insert(lib.library_id, lib.library_name.clone());
-                Ok(Some(Record::BinaryLibrary(lib)))
+                Record::BinaryLibrary(lib)
             }
             RecordType::ClassWithMembersAndTypes => {
-                let rec = self.read_class_with_members_and_types()?;
-                Ok(Some(Record::ClassWithMembersAndTypes(rec)))
+                Record::ClassWithMembersAndTypes(self.read_class_with_members_and_types()?)
             }
-            RecordType::SystemClassWithMembersAndTypes => {
-                let rec = self.read_system_class_with_members_and_types()?;
-                Ok(Some(Record::SystemClassWithMembersAndTypes(rec)))
-            }
+            RecordType::SystemClassWithMembersAndTypes => Record::SystemClassWithMembersAndTypes(
+                self.read_system_class_with_members_and_types()?,
+            ),
             RecordType::SystemClassWithMembers => {
-                let rec = self.read_system_class_with_members()?;
-                Ok(Some(Record::SystemClassWithMembers(rec)))
+                Record::SystemClassWithMembers(self.read_system_class_with_members()?)
             }
             RecordType::ClassWithMembers => {
-                let rec = self.read_class_with_members()?;
-                Ok(Some(Record::ClassWithMembers(rec)))
+                Record::ClassWithMembers(self.read_class_with_members()?)
             }
-            RecordType::ClassWithId => {
-                let rec = self.read_class_with_id()?;
-                Ok(Some(Record::ClassWithId(rec)))
-            }
-            RecordType::BinaryObjectString => {
-                let object_id = self.read_i32()?;
-                let value = self.read_length_prefixed_string()?;
-                Ok(Some(Record::BinaryObjectString { object_id, value }))
-            }
-            RecordType::BinaryArray => {
-                let rec = self.read_binary_array_full()?;
-                Ok(Some(Record::BinaryArray(rec)))
-            }
+            RecordType::ClassWithId => Record::ClassWithId(self.read_class_with_id()?),
+            RecordType::BinaryObjectString => Record::BinaryObjectString {
+                object_id: self.read_i32()?,
+                value: self.read_length_prefixed_string()?,
+            },
+            RecordType::BinaryArray => Record::BinaryArray(self.read_binary_array()?),
             RecordType::MemberPrimitiveTyped => {
-                let pt = PrimitiveType::try_from(self.read_u8()?)?;
-                let value = self.read_primitive_value(pt)?;
-                Ok(Some(Record::MemberPrimitiveTyped {
-                    primitive_type_enum: pt,
+                let primitive_type_enum = PrimitiveType::try_from(self.read_u8()?)?;
+                let value = self.read_primitive_value(primitive_type_enum)?;
+                Record::MemberPrimitiveTyped {
+                    primitive_type_enum,
                     value,
-                }))
-            }
-            RecordType::MemberReference => Ok(Some(Record::MemberReference {
-                id_ref: self.read_i32()?,
-            })),
-            RecordType::ObjectNull => Ok(Some(Record::ObjectNull)),
-            RecordType::ObjectNullMultiple256 => {
-                Ok(Some(Record::ObjectNullMultiple256(ObjectNullMultiple256 {
-                    null_count: self.read_u8()?,
-                })))
-            }
-            RecordType::ObjectNullMultiple => {
-                Ok(Some(Record::ObjectNullMultiple(ObjectNullMultiple {
-                    null_count: self.read_i32()?,
-                })))
-            }
-            RecordType::ArraySinglePrimitive => {
-                let object_id = self.read_i32()?;
-                let length = self.read_i32()?;
-                let pt = PrimitiveType::try_from(self.read_u8()?)?;
-                let mut values = Vec::with_capacity(length as usize);
-                for _ in 0..length {
-                    values.push(self.read_primitive_value(pt)?);
                 }
-                Ok(Some(Record::ArraySinglePrimitive(ArraySinglePrimitive {
-                    object_id,
-                    length,
-                    primitive_type_enum: pt,
-                    element_values: values,
-                })))
+            }
+            RecordType::MemberReference => Record::MemberReference {
+                id_ref: self.read_i32()?,
+            },
+            RecordType::ObjectNull => Record::ObjectNull,
+            RecordType::ObjectNullMultiple256 => {
+                Record::ObjectNullMultiple256(ObjectNullMultiple256 {
+                    null_count: self.read_u8()?,
+                })
+            }
+            RecordType::ObjectNullMultiple => Record::ObjectNullMultiple(ObjectNullMultiple {
+                null_count: self.read_i32()?,
+            }),
+            RecordType::ArraySinglePrimitive => {
+                Record::ArraySinglePrimitive(self.read_array_single_primitive()?)
             }
             RecordType::ArraySingleObject => {
-                let object_id = self.read_i32()?;
-                let length = self.read_i32()?;
-                let values =
-                    self.read_all_elements(length, BinaryType::Object, &AdditionalTypeInfo::None)?;
-                Ok(Some(Record::ArraySingleObject(ArraySingleObject {
-                    object_id,
-                    length,
-                    element_values: values,
-                })))
+                Record::ArraySingleObject(self.read_array_single_object()?)
             }
             RecordType::ArraySingleString => {
-                let object_id = self.read_i32()?;
-                let length = self.read_i32()?;
-                let values =
-                    self.read_all_elements(length, BinaryType::String, &AdditionalTypeInfo::None)?;
-                Ok(Some(Record::ArraySingleString(ArraySingleString {
-                    object_id,
-                    length,
-                    element_values: values,
-                })))
+                Record::ArraySingleString(self.read_array_single_string()?)
             }
-            RecordType::MessageEnd => Ok(Some(Record::MessageEnd)),
-            _ => Err(Error::Custom(format!(
-                "Unimplemented record type 0x{:02x}",
-                header[0]
-            ))),
-        }
+            RecordType::BinaryMethodCall => {
+                Record::BinaryMethodCall(self.read_binary_method_call()?)
+            }
+            RecordType::BinaryMethodReturn => {
+                Record::BinaryMethodReturn(self.read_binary_method_return()?)
+            }
+            RecordType::MessageEnd => Record::MessageEnd,
+        };
+
+        Ok(Some(record))
     }
 
-    fn read_i32(&mut self) -> Result<i32> {
-        let mut buf = [0u8; 4];
+    /// Decodes records until [`Record::MessageEnd`] (inclusive) or clean EOF.
+    pub fn decode_all(&mut self) -> Result<Vec<Record>> {
+        let mut records = Vec::new();
+        while let Some(record) = self.decode_next()? {
+            let is_end = matches!(record, Record::MessageEnd);
+            records.push(record);
+            if is_end {
+                break;
+            }
+        }
+        Ok(records)
+    }
+
+    // --- Primitive & length helpers ---
+
+    fn read_exact_bytes<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let mut buf = [0u8; N];
         self.reader.read_exact(&mut buf)?;
-        self.offset += 4;
-        Ok(i32::from_le_bytes(buf))
+        self.offset += N;
+        Ok(buf)
     }
 
     fn read_u8(&mut self) -> Result<u8> {
-        let mut buf = [0u8; 1];
-        self.reader.read_exact(&mut buf)?;
-        self.offset += 1;
-        Ok(buf[0])
+        Ok(self.read_exact_bytes::<1>()?[0])
     }
+
+    fn read_i8(&mut self) -> Result<i8> {
+        Ok(self.read_u8()? as i8)
+    }
+
+    fn read_i16(&mut self) -> Result<i16> {
+        Ok(i16::from_le_bytes(self.read_exact_bytes::<2>()?))
+    }
+
+    fn read_u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.read_exact_bytes::<2>()?))
+    }
+
+    fn read_i32(&mut self) -> Result<i32> {
+        Ok(i32::from_le_bytes(self.read_exact_bytes::<4>()?))
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.read_exact_bytes::<4>()?))
+    }
+
+    fn read_i64(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.read_exact_bytes::<8>()?))
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.read_exact_bytes::<8>()?))
+    }
+
+    fn read_f32(&mut self) -> Result<f32> {
+        Ok(f32::from_le_bytes(self.read_exact_bytes::<4>()?))
+    }
+
+    fn read_f64(&mut self) -> Result<f64> {
+        Ok(f64::from_le_bytes(self.read_exact_bytes::<8>()?))
+    }
+
+    fn read_utf8_char(&mut self) -> Result<char> {
+        let first = self.read_u8()?;
+        let width = match first {
+            0x00..=0x7F => 1,
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return Err(Error::InvalidChar),
+        };
+
+        let mut buf = [0u8; 4];
+        buf[0] = first;
+        if width > 1 {
+            self.reader.read_exact(&mut buf[1..width])?;
+            self.offset += width - 1;
+        }
+
+        let s = std::str::from_utf8(&buf[..width]).map_err(|_| Error::InvalidChar)?;
+        s.chars().next().ok_or(Error::InvalidChar)
+    }
+
+    fn read_variable_length_int(&mut self) -> Result<u32> {
+        let mut value: u32 = 0;
+        let mut shift = 0;
+        loop {
+            let byte = self.read_u8()?;
+            if shift == 28 && ((byte & 0x80) != 0 || byte > 0x07) {
+                return Err(Error::InvalidVarInt);
+            }
+            value |= u32::from(byte & 0x7F) << shift;
+            if (byte & 0x80) == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+        }
+    }
+
+    fn read_length_prefixed_string(&mut self) -> Result<String> {
+        let len = self.read_variable_length_int()? as usize;
+        if len == 0 {
+            return Ok(String::new());
+        }
+
+        // Bound initial capacity so malformed length prefixes cannot force huge upfront allocations.
+        let mut buf = Vec::with_capacity(len.min(MAX_PREALLOC_BYTES));
+        let read = self
+            .reader
+            .by_ref()
+            .take(len as u64)
+            .read_to_end(&mut buf)?;
+        self.offset += read;
+        if read != len {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated length-prefixed string",
+            )));
+        }
+
+        Ok(String::from_utf8(buf)?)
+    }
+
+    // --- Record decoders ---
 
     fn read_serialization_header(&mut self) -> Result<SerializationHeader> {
         Ok(SerializationHeader {
@@ -198,76 +287,50 @@ impl<R: Read> Decoder<R> {
         })
     }
 
-    fn read_length_prefixed_string(&mut self) -> Result<String> {
-        let length = self.read_variable_length_int()?;
-        if length < 0 {
-            return Err(Error::InvalidStringLength(length));
-        }
-        if length == 0 {
-            return Ok(String::new());
-        }
-        let mut buf = vec![0u8; length as usize];
-        self.reader.read_exact(&mut buf)?;
-        self.offset += length as usize;
-        Ok(String::from_utf8(buf)?)
-    }
-
-    fn read_variable_length_int(&mut self) -> Result<i32> {
-        let mut value: i32 = 0;
-        let mut shift = 0;
-        loop {
-            let b = self.read_u8()?;
-            value |= ((b & 0x7F) as i32) << shift;
-            if (b & 0x80) == 0 {
-                break;
-            }
-            shift += 7;
-            if shift >= 35 {
-                return Err(Error::Custom("Variable length int too long".into()));
-            }
-        }
-        Ok(value)
-    }
-
     fn read_class_info(&mut self) -> Result<ClassInfo> {
         let object_id = self.read_i32()?;
         let name = self.read_length_prefixed_string()?;
-        let member_count = self.read_i32()?;
-        let mut member_names = Vec::with_capacity(member_count as usize);
+        let member_count = validate_non_negative(self.read_i32()?, "class member count")?;
+        let mut member_names = Vec::with_capacity(member_count.min(MAX_PREALLOC_ELEMENTS));
         for _ in 0..member_count {
             member_names.push(self.read_length_prefixed_string()?);
         }
         Ok(ClassInfo {
             object_id,
             name,
-            member_count,
             member_names,
         })
     }
 
-    fn read_member_type_info(&mut self, count: i32) -> Result<MemberTypeInfo> {
-        let mut binary_type_enums = Vec::with_capacity(count as usize);
+    fn read_additional_type_info(&mut self, binary_type: BinaryType) -> Result<AdditionalTypeInfo> {
+        match binary_type {
+            BinaryType::Primitive | BinaryType::PrimitiveArray => Ok(
+                AdditionalTypeInfo::Primitive(PrimitiveType::try_from(self.read_u8()?)?),
+            ),
+            BinaryType::SystemClass => Ok(AdditionalTypeInfo::SystemClass(
+                self.read_length_prefixed_string()?,
+            )),
+            BinaryType::Class => Ok(AdditionalTypeInfo::Class(ClassTypeInfo {
+                type_name: self.read_length_prefixed_string()?,
+                library_id: self.read_i32()?,
+            })),
+            BinaryType::String
+            | BinaryType::Object
+            | BinaryType::ObjectArray
+            | BinaryType::StringArray => Ok(AdditionalTypeInfo::None),
+        }
+    }
+
+    fn read_member_type_info(&mut self, count: usize) -> Result<MemberTypeInfo> {
+        let cap = count.min(MAX_PREALLOC_ELEMENTS);
+        let mut binary_type_enums = Vec::with_capacity(cap);
         for _ in 0..count {
             binary_type_enums.push(BinaryType::try_from(self.read_u8()?)?);
         }
 
-        let mut additional_infos = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let bt = binary_type_enums[i as usize];
-            let info = match bt {
-                BinaryType::Primitive => {
-                    AdditionalTypeInfo::Primitive(PrimitiveType::try_from(self.read_u8()?)?)
-                }
-                BinaryType::SystemClass => {
-                    AdditionalTypeInfo::SystemClass(self.read_length_prefixed_string()?)
-                }
-                BinaryType::Class => AdditionalTypeInfo::Class(ClassTypeInfo {
-                    type_name: self.read_length_prefixed_string()?,
-                    library_id: self.read_i32()?,
-                }),
-                _ => AdditionalTypeInfo::None,
-            };
-            additional_infos.push(info);
+        let mut additional_infos = Vec::with_capacity(cap);
+        for &bt in &binary_type_enums {
+            additional_infos.push(self.read_additional_type_info(bt)?);
         }
 
         Ok(MemberTypeInfo {
@@ -278,20 +341,19 @@ impl<R: Read> Decoder<R> {
 
     fn read_class_with_members_and_types(&mut self) -> Result<ClassWithMembersAndTypes> {
         let class_info = self.read_class_info()?;
-        let member_type_info = self.read_member_type_info(class_info.member_count)?;
+        let member_count = class_info.member_names.len();
+        let member_type_info = self.read_member_type_info(member_count)?;
         let library_id = self.read_i32()?;
 
         self.metadata_registry.insert(
             class_info.object_id,
-            ClassInfoWithTypes {
-                class_info: class_info.clone(),
+            ClassMetadata {
+                member_count,
                 member_type_info: Some(member_type_info.clone()),
-                library_id: Some(library_id),
             },
         );
 
-        let member_values =
-            self.read_all_member_values(&class_info, &Some(member_type_info.clone()))?;
+        let member_values = self.read_member_values(member_count, Some(&member_type_info))?;
         Ok(ClassWithMembersAndTypes {
             class_info,
             member_type_info,
@@ -304,19 +366,18 @@ impl<R: Read> Decoder<R> {
         &mut self,
     ) -> Result<SystemClassWithMembersAndTypes> {
         let class_info = self.read_class_info()?;
-        let member_type_info = self.read_member_type_info(class_info.member_count)?;
+        let member_count = class_info.member_names.len();
+        let member_type_info = self.read_member_type_info(member_count)?;
 
         self.metadata_registry.insert(
             class_info.object_id,
-            ClassInfoWithTypes {
-                class_info: class_info.clone(),
+            ClassMetadata {
+                member_count,
                 member_type_info: Some(member_type_info.clone()),
-                library_id: None,
             },
         );
 
-        let member_values =
-            self.read_all_member_values(&class_info, &Some(member_type_info.clone()))?;
+        let member_values = self.read_member_values(member_count, Some(&member_type_info))?;
         Ok(SystemClassWithMembersAndTypes {
             class_info,
             member_type_info,
@@ -326,17 +387,17 @@ impl<R: Read> Decoder<R> {
 
     fn read_system_class_with_members(&mut self) -> Result<SystemClassWithMembers> {
         let class_info = self.read_class_info()?;
+        let member_count = class_info.member_names.len();
 
         self.metadata_registry.insert(
             class_info.object_id,
-            ClassInfoWithTypes {
-                class_info: class_info.clone(),
+            ClassMetadata {
+                member_count,
                 member_type_info: None,
-                library_id: None,
             },
         );
 
-        let member_values = self.read_all_member_values(&class_info, &None)?;
+        let member_values = self.read_member_values(member_count, None)?;
         Ok(SystemClassWithMembers {
             class_info,
             member_values,
@@ -345,18 +406,18 @@ impl<R: Read> Decoder<R> {
 
     fn read_class_with_members(&mut self) -> Result<ClassWithMembers> {
         let class_info = self.read_class_info()?;
+        let member_count = class_info.member_names.len();
         let library_id = self.read_i32()?;
 
         self.metadata_registry.insert(
             class_info.object_id,
-            ClassInfoWithTypes {
-                class_info: class_info.clone(),
+            ClassMetadata {
+                member_count,
                 member_type_info: None,
-                library_id: Some(library_id),
             },
         );
 
-        let member_values = self.read_all_member_values(&class_info, &None)?;
+        let member_values = self.read_member_values(member_count, None)?;
         Ok(ClassWithMembers {
             class_info,
             library_id,
@@ -371,11 +432,11 @@ impl<R: Read> Decoder<R> {
         let meta = self
             .metadata_registry
             .get(&metadata_id)
-            .ok_or_else(|| Error::Custom(format!("Metadata ID {} not found", metadata_id)))?
+            .ok_or(Error::UnknownMetadataId(metadata_id))?
             .clone();
 
         let member_values =
-            self.read_all_member_values(&meta.class_info, &meta.member_type_info)?;
+            self.read_member_values(meta.member_count, meta.member_type_info.as_ref())?;
 
         Ok(ClassWithId {
             object_id,
@@ -384,48 +445,43 @@ impl<R: Read> Decoder<R> {
         })
     }
 
-    fn read_binary_array_full(&mut self) -> Result<BinaryArray> {
+    fn read_binary_array(&mut self) -> Result<BinaryArray> {
         let object_id = self.read_i32()?;
-        let binary_array_type_enum = self.read_u8()?;
-        let rank = self.read_i32()?;
-        let mut lengths = Vec::with_capacity(rank as usize);
+        let binary_array_type = BinaryArrayType::try_from(self.read_u8()?)?;
+        let rank = validate_positive(self.read_i32()?, "binary array rank")?;
+
+        let mut lengths = Vec::with_capacity(rank.min(MAX_PREALLOC_ELEMENTS));
+        let mut total_elements: usize = 1;
         for _ in 0..rank {
-            lengths.push(self.read_i32()?);
+            let dim = self.read_i32()?;
+            let dim_usize = validate_non_negative(dim, "binary array dimension length")?;
+            total_elements = total_elements
+                .checked_mul(dim_usize)
+                .ok_or(Error::InvalidLength {
+                    context: "binary array total element count",
+                    value: i64::from(dim),
+                })?;
+            lengths.push(dim);
         }
 
-        let mut lower_bounds = None;
-        if binary_array_type_enum == 3 || binary_array_type_enum == 4 || binary_array_type_enum == 5
-        {
-            let mut bounds = Vec::with_capacity(rank as usize);
+        let lower_bounds = if binary_array_type.has_lower_bounds() {
+            let mut bounds = Vec::with_capacity(rank.min(MAX_PREALLOC_ELEMENTS));
             for _ in 0..rank {
                 bounds.push(self.read_i32()?);
             }
-            lower_bounds = Some(bounds);
-        }
-
-        let type_enum = BinaryType::try_from(self.read_u8()?)?;
-        let additional_type_info = match type_enum {
-            BinaryType::Primitive => {
-                AdditionalTypeInfo::Primitive(PrimitiveType::try_from(self.read_u8()?)?)
-            }
-            BinaryType::SystemClass => {
-                AdditionalTypeInfo::SystemClass(self.read_length_prefixed_string()?)
-            }
-            BinaryType::Class => AdditionalTypeInfo::Class(ClassTypeInfo {
-                type_name: self.read_length_prefixed_string()?,
-                library_id: self.read_i32()?,
-            }),
-            _ => AdditionalTypeInfo::None,
+            Some(bounds)
+        } else {
+            None
         };
 
-        let total_elements: i32 = lengths.iter().product();
+        let type_enum = BinaryType::try_from(self.read_u8()?)?;
+        let additional_type_info = self.read_additional_type_info(type_enum)?;
         let element_values =
-            self.read_all_elements(total_elements, type_enum, &additional_type_info)?;
+            self.read_array_elements(total_elements, type_enum, &additional_type_info)?;
 
         Ok(BinaryArray {
             object_id,
-            binary_array_type_enum,
-            rank,
+            binary_array_type,
             lengths,
             lower_bounds,
             type_enum,
@@ -434,77 +490,144 @@ impl<R: Read> Decoder<R> {
         })
     }
 
+    fn read_array_single_primitive(&mut self) -> Result<ArraySinglePrimitive> {
+        let object_id = self.read_i32()?;
+        let length = validate_non_negative(self.read_i32()?, "ArraySinglePrimitive length")?;
+        let primitive_type_enum = PrimitiveType::try_from(self.read_u8()?)?;
+        let mut element_values = Vec::with_capacity(length.min(MAX_PREALLOC_ELEMENTS));
+        for _ in 0..length {
+            element_values.push(self.read_primitive_value(primitive_type_enum)?);
+        }
+        Ok(ArraySinglePrimitive {
+            object_id,
+            primitive_type_enum,
+            element_values,
+        })
+    }
+
+    fn read_array_single_object(&mut self) -> Result<ArraySingleObject> {
+        let object_id = self.read_i32()?;
+        let length = self.read_i32()?;
+        let count = validate_non_negative(length, "ArraySingleObject length")?;
+        let element_values =
+            self.read_array_elements(count, BinaryType::Object, &AdditionalTypeInfo::None)?;
+        Ok(ArraySingleObject {
+            object_id,
+            length,
+            element_values,
+        })
+    }
+
+    fn read_array_single_string(&mut self) -> Result<ArraySingleString> {
+        let object_id = self.read_i32()?;
+        let length = self.read_i32()?;
+        let count = validate_non_negative(length, "ArraySingleString length")?;
+        let element_values =
+            self.read_array_elements(count, BinaryType::String, &AdditionalTypeInfo::None)?;
+        Ok(ArraySingleString {
+            object_id,
+            length,
+            element_values,
+        })
+    }
+
+    fn read_binary_method_call(&mut self) -> Result<BinaryMethodCall> {
+        let message_flags = MessageFlags::new(self.read_u32()?);
+        let method_name = self.read_string_value_with_code()?;
+        let type_name = self.read_string_value_with_code()?;
+        let call_context = if message_flags.contains(MessageFlags::CONTEXT_INLINE) {
+            Some(self.read_string_value_with_code()?)
+        } else {
+            None
+        };
+        let args = if message_flags.contains(MessageFlags::ARGS_INLINE) {
+            Some(self.read_array_of_value_with_code()?)
+        } else {
+            None
+        };
+
+        Ok(BinaryMethodCall {
+            message_flags,
+            method_name,
+            type_name,
+            call_context,
+            args,
+        })
+    }
+
+    fn read_binary_method_return(&mut self) -> Result<BinaryMethodReturn> {
+        let message_flags = MessageFlags::new(self.read_u32()?);
+        let return_value = if message_flags.contains(MessageFlags::RETURN_VALUE_INLINE) {
+            Some(self.read_value_with_code()?)
+        } else {
+            None
+        };
+        let call_context = if message_flags.contains(MessageFlags::CONTEXT_INLINE) {
+            Some(self.read_string_value_with_code()?)
+        } else {
+            None
+        };
+        let args = if message_flags.contains(MessageFlags::ARGS_INLINE) {
+            Some(self.read_array_of_value_with_code()?)
+        } else {
+            None
+        };
+
+        Ok(BinaryMethodReturn {
+            message_flags,
+            return_value,
+            call_context,
+            args,
+        })
+    }
+
+    fn read_value_with_code(&mut self) -> Result<ValueWithCode> {
+        let primitive_type_enum = PrimitiveType::try_from(self.read_u8()?)?;
+        let value = self.read_primitive_value(primitive_type_enum)?;
+        Ok(ValueWithCode {
+            primitive_type_enum,
+            value,
+        })
+    }
+
+    fn read_string_value_with_code(&mut self) -> Result<String> {
+        let primitive_type_enum = PrimitiveType::try_from(self.read_u8()?)?;
+        if primitive_type_enum != PrimitiveType::String {
+            return Err(Error::ExpectedStringPrimitive(primitive_type_enum));
+        }
+        self.read_length_prefixed_string()
+    }
+
+    fn read_array_of_value_with_code(&mut self) -> Result<Vec<ValueWithCode>> {
+        let len = validate_non_negative(self.read_i32()?, "ArrayOfValueWithCode length")?;
+        let mut values = Vec::with_capacity(len.min(MAX_PREALLOC_ELEMENTS));
+        for _ in 0..len {
+            values.push(self.read_value_with_code()?);
+        }
+        Ok(values)
+    }
+
+    // --- Value decoders ---
+
     fn read_primitive_value(&mut self, pt: PrimitiveType) -> Result<PrimitiveValue> {
         match pt {
             PrimitiveType::Boolean => Ok(PrimitiveValue::Boolean(self.read_u8()? != 0)),
             PrimitiveType::Byte => Ok(PrimitiveValue::Byte(self.read_u8()?)),
-            PrimitiveType::Char => {
-                let b = self.read_u8()?;
-                Ok(PrimitiveValue::Char(b as char))
-            }
-            PrimitiveType::Int16 => {
-                let mut buf = [0u8; 2];
-                self.reader.read_exact(&mut buf)?;
-                self.offset += 2;
-                Ok(PrimitiveValue::Int16(i16::from_le_bytes(buf)))
-            }
-            PrimitiveType::Int32 => Ok(PrimitiveValue::Int32(self.read_i32()?)),
-            PrimitiveType::Int64 => {
-                let mut buf = [0u8; 8];
-                self.reader.read_exact(&mut buf)?;
-                self.offset += 8;
-                Ok(PrimitiveValue::Int64(i64::from_le_bytes(buf)))
-            }
-            PrimitiveType::TimeSpan => {
-                let mut buf = [0u8; 8];
-                self.reader.read_exact(&mut buf)?;
-                self.offset += 8;
-                Ok(PrimitiveValue::TimeSpan(i64::from_le_bytes(buf)))
-            }
-            PrimitiveType::DateTime => {
-                let mut buf = [0u8; 8];
-                self.reader.read_exact(&mut buf)?;
-                self.offset += 8;
-                Ok(PrimitiveValue::DateTime(u64::from_le_bytes(buf)))
-            }
-            PrimitiveType::SByte => Ok(PrimitiveValue::SByte(self.read_u8()? as i8)),
-            PrimitiveType::Single => {
-                let mut buf = [0u8; 4];
-                self.reader.read_exact(&mut buf)?;
-                self.offset += 4;
-                Ok(PrimitiveValue::Single(f32::from_le_bytes(buf)))
-            }
-            PrimitiveType::Double => {
-                let mut buf = [0u8; 8];
-                self.reader.read_exact(&mut buf)?;
-                self.offset += 8;
-                Ok(PrimitiveValue::Double(f64::from_le_bytes(buf)))
-            }
+            PrimitiveType::Char => Ok(PrimitiveValue::Char(self.read_utf8_char()?)),
             PrimitiveType::Decimal => {
-                let mut buf = [0u8; 16];
-                self.reader.read_exact(&mut buf)?;
-                self.offset += 16;
-                // Represent as a hex string or just raw bytes for now since we don't have a 128-bit decimal type easily
-                Ok(PrimitiveValue::Decimal(hex::encode(buf)))
+                Ok(PrimitiveValue::Decimal(self.read_length_prefixed_string()?))
             }
-            PrimitiveType::UInt16 => {
-                let mut buf = [0u8; 2];
-                self.reader.read_exact(&mut buf)?;
-                self.offset += 2;
-                Ok(PrimitiveValue::UInt16(u16::from_le_bytes(buf)))
-            }
-            PrimitiveType::UInt32 => {
-                let mut buf = [0u8; 4];
-                self.reader.read_exact(&mut buf)?;
-                self.offset += 4;
-                Ok(PrimitiveValue::UInt32(u32::from_le_bytes(buf)))
-            }
-            PrimitiveType::UInt64 => {
-                let mut buf = [0u8; 8];
-                self.reader.read_exact(&mut buf)?;
-                self.offset += 8;
-                Ok(PrimitiveValue::UInt64(u64::from_le_bytes(buf)))
-            }
+            PrimitiveType::Double => Ok(PrimitiveValue::Double(self.read_f64()?)),
+            PrimitiveType::Int16 => Ok(PrimitiveValue::Int16(self.read_i16()?)),
+            PrimitiveType::Int32 => Ok(PrimitiveValue::Int32(self.read_i32()?)),
+            PrimitiveType::Int64 => Ok(PrimitiveValue::Int64(self.read_i64()?)),
+            PrimitiveType::SByte => Ok(PrimitiveValue::SByte(self.read_i8()?)),
+            PrimitiveType::Single => Ok(PrimitiveValue::Single(self.read_f32()?)),
+            PrimitiveType::TimeSpan => Ok(PrimitiveValue::TimeSpan(self.read_i64()?)),
+            PrimitiveType::DateTime => Ok(PrimitiveValue::DateTime(self.read_u64()?)),
+            PrimitiveType::UInt16 => Ok(PrimitiveValue::UInt16(self.read_u16()?)),
+            PrimitiveType::UInt32 => Ok(PrimitiveValue::UInt32(self.read_u32()?)),
+            PrimitiveType::UInt64 => Ok(PrimitiveValue::UInt64(self.read_u64()?)),
             PrimitiveType::String => {
                 Ok(PrimitiveValue::String(self.read_length_prefixed_string()?))
             }
@@ -518,82 +641,102 @@ impl<R: Read> Decoder<R> {
         add_info: &AdditionalTypeInfo,
     ) -> Result<ObjectValue> {
         match bt {
-            BinaryType::Primitive => {
-                if let AdditionalTypeInfo::Primitive(pt) = add_info {
+            BinaryType::Primitive => match add_info {
+                AdditionalTypeInfo::Primitive(pt) => {
                     Ok(ObjectValue::Primitive(self.read_primitive_value(*pt)?))
-                } else {
-                    Err(Error::Custom("Expected primitive type info".into()))
                 }
-            }
+                _ => Err(Error::MissingPrimitiveTypeInfo),
+            },
             _ => {
-                if let Some(record) = self.decode_next()? {
-                    Ok(ObjectValue::Record(Box::new(record)))
-                } else {
-                    Err(Error::Custom("Expected record for object value".into()))
-                }
+                let record = self
+                    .decode_next()?
+                    .ok_or(Error::UnexpectedEof("nested object value"))?;
+                Ok(ObjectValue::Record(Box::new(record)))
             }
         }
     }
 
-    fn read_all_member_values(
+    fn read_member_values(
         &mut self,
-        class_info: &ClassInfo,
-        member_type_info: &Option<MemberTypeInfo>,
+        member_count: usize,
+        member_type_info: Option<&MemberTypeInfo>,
     ) -> Result<Vec<ObjectValue>> {
-        let mut values = Vec::with_capacity(class_info.member_count as usize);
-        for i in 0..class_info.member_count {
-            if let Some(mti) = member_type_info {
-                let bt = mti.binary_type_enums[i as usize];
-                let add_info = &mti.additional_infos[i as usize];
-                values.push(self.read_object_value(bt, add_info)?);
-            } else if let Some(record) = self.decode_next()? {
-                values.push(ObjectValue::Record(Box::new(record)));
-            } else {
-                return Err(Error::Custom("Expected record for member value".into()));
-            }
+        let mut values = Vec::with_capacity(member_count.min(MAX_PREALLOC_ELEMENTS));
+        for i in 0..member_count {
+            let value = match member_type_info {
+                Some(mti) => {
+                    let bt = mti.binary_type_enums[i];
+                    let add_info = &mti.additional_infos[i];
+                    self.read_object_value(bt, add_info)?
+                }
+                None => {
+                    let record = self
+                        .decode_next()?
+                        .ok_or(Error::UnexpectedEof("untyped class member value"))?;
+                    ObjectValue::Record(Box::new(record))
+                }
+            };
+            values.push(value);
         }
         Ok(values)
     }
 
-    fn read_all_elements(
+    fn read_array_elements(
         &mut self,
-        count: i32,
+        total_elements: usize,
         bt: BinaryType,
         add_info: &AdditionalTypeInfo,
     ) -> Result<Vec<ObjectValue>> {
-        let mut values = Vec::with_capacity(count as usize);
-        let mut i = 0;
-        while i < count {
+        let mut values = Vec::with_capacity(total_elements.min(MAX_PREALLOC_ELEMENTS));
+        let mut seen: usize = 0;
+
+        while seen < total_elements {
             let val = self.read_object_value(bt, add_info)?;
-            match &val {
+            let advance = match &val {
                 ObjectValue::Record(r) => match r.as_ref() {
                     Record::ObjectNullMultiple(n) => {
-                        for _ in 0..n.null_count {
-                            values.push(ObjectValue::Primitive(PrimitiveValue::Null));
-                            i += 1;
-                        }
-                        continue;
+                        validate_positive(n.null_count, "ObjectNullMultiple null_count")?
                     }
-                    Record::ObjectNullMultiple256(n) => {
-                        for _ in 0..n.null_count {
-                            values.push(ObjectValue::Primitive(PrimitiveValue::Null));
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    Record::ObjectNull => {
-                        values.push(ObjectValue::Primitive(PrimitiveValue::Null));
-                    }
-                    _ => {
-                        values.push(val);
-                    }
+                    Record::ObjectNullMultiple256(n) => validate_positive(
+                        i32::from(n.null_count),
+                        "ObjectNullMultiple256 null_count",
+                    )?,
+                    _ => 1,
                 },
-                _ => {
-                    values.push(val);
-                }
+                ObjectValue::Primitive(_) => 1,
+            };
+
+            seen = seen.checked_add(advance).ok_or(Error::InvalidLength {
+                context: "array element count",
+                value: advance as i64,
+            })?;
+            if seen > total_elements {
+                return Err(Error::InvalidLength {
+                    context: "null run exceeds array length",
+                    value: seen as i64,
+                });
             }
-            i += 1;
+
+            values.push(val);
         }
+
         Ok(values)
     }
+}
+
+fn validate_non_negative(value: i32, context: &'static str) -> Result<usize> {
+    usize::try_from(value).map_err(|_| Error::InvalidLength {
+        context,
+        value: i64::from(value),
+    })
+}
+
+fn validate_positive(value: i32, context: &'static str) -> Result<usize> {
+    if value <= 0 {
+        return Err(Error::InvalidLength {
+            context,
+            value: i64::from(value),
+        });
+    }
+    Ok(value as usize)
 }

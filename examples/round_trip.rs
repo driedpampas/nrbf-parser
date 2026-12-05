@@ -1,4 +1,4 @@
-// nrbf-parser - A high-performance MS-NRBF binary parser and encoder.
+// nrbf-parser - A MS-NRBF binary parser and encoder.
 // Copyright (C) 2026  driedpampas@proton.me
 //
 // This program is free software: you can redistribute it and/or modify
@@ -14,13 +14,43 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-use nrbf_parser::Decoder;
-use nrbf_parser::Encoder;
 use nrbf_parser::interleaved::{from_interleaved, to_interleaved};
-use nrbf_parser::records::Record;
+use nrbf_parser::{Decoder, Encoder, Record};
 use std::env;
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read};
+
+fn verify_bytes(label: &str, original: &[u8], reconstructed: &[u8]) -> bool {
+    if original == reconstructed {
+        println!(
+            "PASS [{label}]: byte-for-byte identical ({} bytes)",
+            original.len()
+        );
+        return true;
+    }
+
+    eprintln!(
+        "FAIL [{label}]: original {} bytes vs reconstructed {} bytes",
+        original.len(),
+        reconstructed.len()
+    );
+    if let Some(pos) = original
+        .iter()
+        .zip(reconstructed.iter())
+        .position(|(a, b)| a != b)
+    {
+        eprintln!(
+            "  first difference at offset 0x{pos:x}: original 0x{:02x}, reconstructed 0x{:02x}",
+            original[pos], reconstructed[pos]
+        );
+    }
+    false
+}
+
+fn encode_to_vec(records: &[Record]) -> nrbf_parser::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out);
+    encoder.encode_all(records)?;
+    Ok(out)
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
@@ -29,97 +59,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    let input_path = &args[1];
-    println!("Reading original file: {}", input_path);
-    let file = File::open(input_path)?;
-    let mut original_data = Vec::new();
-    File::open(input_path)?.read_to_end(&mut original_data)?;
-
-    let reader = BufReader::new(file);
-    let mut decoder = Decoder::new(reader);
-
-    let mut records = Vec::new();
-    while let Some(record) = decoder.decode_next()? {
-        let is_end = matches!(record, Record::MessageEnd);
-        records.push(record);
-        if is_end {
-            break;
-        }
-    }
-    println!("Parsed {} records.", records.len());
-
-    // Serialize to JSON
-    let json = serde_json::to_string_pretty(&records)?;
-    let json_path = "output.json";
-    std::fs::write(json_path, &json)?;
-    println!("Saved records to {}", json_path);
-
-    // Serialize to Interleaved JSON
-    let interleaved_json = to_interleaved(&records);
-    let interleaved_json_str = serde_json::to_string_pretty(&interleaved_json)?;
-    let interleaved_path = "interleaved.json";
-    std::fs::write(interleaved_path, &interleaved_json_str)?;
-    println!("Saved interleaved records to {}", interleaved_path);
-
-    // Deserialize from JSON
-    let deserialized_records: Vec<Record> = serde_json::from_str(&json)?;
+    let original = std::fs::read(&args[1])?;
+    let mut decoder = Decoder::new(original.as_slice());
+    let records = decoder.decode_all()?;
+    let consumed = &original[..decoder.position()];
     println!(
-        "Deserialized {} records from JSON.",
-        deserialized_records.len()
+        "Parsed {} records ({} bytes).",
+        records.len(),
+        consumed.len()
     );
 
-    // Encode back to binary
-    let output_path = "reconstructed.meta";
-    let out_file = File::create(output_path)?;
-    let mut encoder = Encoder::new(BufWriter::new(out_file));
+    let direct_bytes = encode_to_vec(&records)?;
+    let direct_ok = verify_bytes("direct", consumed, &direct_bytes);
 
-    for record in &deserialized_records {
-        encoder.encode(record)?;
-    }
-    // Ensure everything is flushed
-    drop(encoder);
-    println!("Reconstructed binary saved to {}", output_path);
+    let json = serde_json::to_string(&records)?;
+    let from_json: Vec<Record> = serde_json::from_str(&json)?;
+    let json_bytes = encode_to_vec(&from_json)?;
+    let json_ok = verify_bytes("serde_json", consumed, &json_bytes);
 
-    // Interleaved reconstruction check
-    println!("--- Interleaved Round Trip Check ---");
-    let interleaved_reconstructed_records = from_interleaved(interleaved_json);
-    println!(
-        "Deserialized {} records from Interleaved JSON.",
-        interleaved_reconstructed_records.len()
-    );
+    let interleaved = to_interleaved(&records);
+    let from_int = from_interleaved(&interleaved)?;
+    let int_bytes = encode_to_vec(&from_int)?;
+    let int_ok = verify_bytes("interleaved", consumed, &int_bytes);
 
-    let interleaved_output_path = "reconstructed_interleaved.meta";
-    let int_out_file = File::create(interleaved_output_path)?;
-    let mut int_encoder = Encoder::new(BufWriter::new(int_out_file));
-
-    for record in &interleaved_reconstructed_records {
-        int_encoder.encode(record)?;
-    }
-    drop(int_encoder);
-
-    let mut int_reconstructed_data = Vec::new();
-    File::open(interleaved_output_path)?.read_to_end(&mut int_reconstructed_data)?;
-
-    if original_data == int_reconstructed_data {
-        println!("SUCCESS: Interleaved reconstructed binary is identical to original!");
-    } else {
-        println!("FAILURE: Interleaved reconstructed binary differs from original.");
-        println!(
-            "Original size: {}, Reconstructed size: {}",
-            original_data.len(),
-            int_reconstructed_data.len()
-        );
-        // Find first difference
-        let min_len = std::cmp::min(original_data.len(), int_reconstructed_data.len());
-        for i in 0..min_len {
-            if original_data[i] != int_reconstructed_data[i] {
-                println!(
-                    "First difference at offset 0x{:x}: original 0x{:02x}, reconstructed 0x{:02x}",
-                    i, original_data[i], int_reconstructed_data[i]
-                );
-                break;
-            }
-        }
+    if !(direct_ok && json_ok && int_ok) {
+        std::process::exit(1);
     }
 
     Ok(())
