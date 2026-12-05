@@ -5,7 +5,6 @@ edition = "2024"
 authors = ["driedpampas@proton.me"]
 description = "A MS-NRBF (.NET Remoting Binary Format) parser and encoder for Rust"
 repository = "https://github.com/driedpampas/nrbf-parser"
-homepage = "https://github.com/driedpampas/nrbf-parser"
 documentation = "https://docs.rs/nrbf-parser"
 license = "GPL-3.0-or-later"
 readme = "README.md"
